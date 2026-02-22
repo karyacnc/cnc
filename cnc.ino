@@ -30,13 +30,6 @@
 #include "structures.h"
 #include <ArduinoJson.h>
 
-// ESP-NOW includes
-#if defined(ESP8266)
-#include <espnow.h>
-#elif defined(ESP32)
-#include <esp_now.h>
-#endif
-
 // ESP32 specific includes
 #if defined(ESP32)
 #include "driver/gpio.h"
@@ -73,57 +66,6 @@
 // COMMON MACROS (harus tersedia sebelum digunakan)
 // =============================================================================
 #define sqr(x) ((x) * (x))
-
-// =============================================================================
-// ESP-NOW DATA STRUCTURES (harus dideklarasikan sebelum forward declarations)
-// =============================================================================
-
-// ESP-NOW Message Types
-#define MSG_TYPE_MANAGER_BROADCAST 0x01
-#define MSG_TYPE_CNC_REGISTER 0x02
-#define MSG_TYPE_CNC_STATUS 0x03
-#define MSG_TYPE_CNC_POSITION 0x04
-#define MSG_TYPE_MANAGER_CMD 0x05
-#define MSG_TYPE_MANAGER_STATUS_REQ 0x06
-
-// Manager Commands
-#define CMD_START 0x01
-#define CMD_STOP 0x02
-#define CMD_PAUSE 0x03
-#define CMD_RESUME 0x04
-#define CMD_HOME 0x05
-#define CMD_JOG 0x06
-#define CMD_RESET 0x07
-
-// ESP-NOW Data Structures
-struct CNCRegisterData {
-  char name[32];
-  char type[16];
-  char ip[16];
-};
-
-struct CNCStatus {
-  bool jobRunning;
-  bool jobPaused;
-  int progress;
-  char fileName[64];
-  float posX, posY, posZ;
-};
-
-struct CNCPositionData {
-  float x, y, z;
-  uint32_t timestamp;
-};
-
-struct ManagerCmd {
-  uint8_t cmd;
-  char param[128];
-};
-
-struct ESPNowMessage {
-  uint8_t msgType;
-  uint8_t data[240];
-};
 
 // =============================================================================
 // SECTION 2: FORWARD DECLARATIONS
@@ -191,22 +133,6 @@ int getGlobalSpeed();
 bool loadAllConfig();
 
 // -----------------------------------------------------------------------------
-// ESP-NOW Functions
-// -----------------------------------------------------------------------------
-void initESPNowForCNC();
-#if defined(ESP8266)
-void onESPNowDataRecv(uint8_t *mac, uint8_t *data, uint8_t len);
-#elif defined(ESP32)
-void onESPNowDataRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len);
-#endif
-void handleManagerBroadcast(const uint8_t *mac);
-void registerWithManager();
-void handleManagerCommand(ESPNowMessage *msg);
-void sendStatusToManager(const uint8_t *mac);
-void broadcastPositionToManager();
-void sendStatusToManagerPeriodically();
-
-// -----------------------------------------------------------------------------
 // Network & Server Functions
 // -----------------------------------------------------------------------------
 bool connectToWiFi();
@@ -272,6 +198,7 @@ bool shaper_enabled = false;
 // Masker Bit untuk Fast GPIO (Direct Port Access)
 uint32_t maskDir[3];
 uint32_t maskToolPwm;
+uint32_t maskToolOn;
 
 // -----------------------------------------------------------------------------
 // 3.2 Position & Planning Variables
@@ -363,6 +290,37 @@ volatile bool isTestLaser = false;
 volatile uint32_t testingLaser = 0;
 
 // -----------------------------------------------------------------------------
+// Zero Cross Detection Variables
+// -----------------------------------------------------------------------------
+volatile bool zeroCrossDetected = false;   // Flag zero-cross terdeteksi
+volatile uint32_t zeroCrossTime = 0;       // Waktu terakhir zero-cross dalam absTime ticks
+volatile uint32_t toolOnAt = 0;            // Waktu (absTime) saat tool harus dinyalakan
+volatile uint8_t zeroCrossTargetPower = 0; // Target power untuk zero-cross mode (0-255)
+
+// Auto-calculated half-cycle ticks menggunakan exponential moving average
+volatile uint32_t zcHalfCycleTicks = 625;  // Default 10ms @ 50Hz, auto-update
+volatile uint32_t zcLastAbsTime = 0;       // Waktu ZC sebelumnya dalam absTime
+
+// -----------------------------------------------------------------------------
+// 3.6b Power-Fail Detection & State Save Variables
+// -----------------------------------------------------------------------------
+#define POWER_FAIL_THRESHOLD_MS 100        // Threshold 100ms tanpa ZC = mati PLN
+#define POWER_FAIL_FILE "/powerfail.json"   // File untuk simpan state
+volatile bool powerFailDetected = false;    // Flag power fail terdeteksi
+volatile bool stateSaved = false;           // Flag state sudah disimpan
+volatile bool forceStop = false;            // Flag emergency stop - ISR stop semua
+int32_t lastZeroCrossTimeMs = 0;           // Waktu terakhir ZC dalam ms
+
+// Resume state structure - hanya untuk simpan posisi mesin saat mati PLN
+struct ResumeState {
+  int32_t realStepX, realStepY, realStepZ;  // Step count untuk setiap axis
+  float jobX, jobY, jobZ;                   // Posisi awal job (mm)
+  bool valid;                               // Flag state valid
+};
+ResumeState resumeState = {0, 0, 0, 0.0f, 0.0f, 0.0f, false};
+bool needResume = false;                    // Flag menandakan perlu resume posisi
+
+// -----------------------------------------------------------------------------
 // 3.7 Jog Control Variables
 // -----------------------------------------------------------------------------
 uint32_t lastJogTime = 0;               // Waktu terakhir jog (millis)
@@ -394,16 +352,10 @@ IPAddress gateway(192, 168, 1, 1);
 IPAddress subnet(255, 255, 255, 0);
 IPAddress dns(192, 168, 1, 1);
 
-// ESP-NOW Variables
-uint8_t managerMAC[6] = {0};
-bool managerFound = false;
-uint8_t broadcastAddress[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-
 char cncName[32] = "CNC Machine 1";
 char cncIP[16] = "";
 
 uint32_t lastPositionBroadcast = 0;
-uint32_t lastManagerStatusSend = 0;
 
 // Karyacnc Configuration
 String karyacncIP = "";
@@ -426,7 +378,7 @@ AxisConfig cfg[3] = {
 };
 
 MotionConfig motionCfg = {0.5, 10.0, false, true};
-ToolConfig toolCfg = {D8, 100, 1, 0};
+ToolConfig toolCfg = {D8, 255, 22, 100, 1, 0, false, false}; // pinPwm, pinToolOn, pinZeroCross, scale, mode, pwmMode, useZeroCross, invertToolOn
 HomingConfig homingCfg = {D0, 100.0, 2.0};
 SystemConfig systemCfg = {
     false, 2, 255, 1}; // broadcastPositionWhenJobRunning, motorStepPulseWidth, testLaserPower, testLaserTime
@@ -667,6 +619,46 @@ ICACHE_RAM_ATTR static inline uint32_t processAxisMoveInline(
 extern volatile bool isPreviewMode;
 
 // -----------------------------------------------------------------------------
+// Zero Cross Detection ISR
+// -----------------------------------------------------------------------------
+ISR_ATTR void zeroCrossISR() {
+  if (!toolCfg.useZeroCross) return;
+  
+  zeroCrossDetected = true;
+  lastZeroCrossTimeMs = millis(); // Catat waktu ZC untuk deteksi mati PLN
+  
+  // Update exponential moving average dari half-cycle ticks
+  if (zcLastAbsTime > 0) {
+    uint32_t delta = absTime - zcLastAbsTime;
+    // Exponential moving average: avg = (avg + new) / 2
+    zcHalfCycleTicks = (zcHalfCycleTicks + delta) >> 1;
+  }
+  zcLastAbsTime = absTime;
+  
+  // Jika mode zero-cross PWM aktif
+  if (toolCfg.pwmMode == 2) {
+    // Matikan tool saat zero-cross terdeteksi
+    GPOClear(maskToolPwm);
+    
+    // Hitung kapan tool harus dinyalakan kembali
+    // Power 255 = nyala segera (delay 0)
+    // Power 0 = tidak pernah nyala dalam setengah siklus ini
+    if (zeroCrossTargetPower > 0) {
+      // Delay proportional dengan (255 - power)
+      // Semakin kecil power, semakin lama delay
+      uint32_t delayTicks = ((255 - zeroCrossTargetPower) * zcHalfCycleTicks) >> 8; // div 255 -> >> 8 approx
+      if (delayTicks == 0) delayTicks = 1; // minimal delay 1 tick
+      
+      // Catat waktu nyala berikutnya dalam absTime ticks
+      toolOnAt = absTime + delayTicks;
+    } else {
+      // Power = 0, tidak perlu nyala
+      toolOnAt = 0;
+    }
+  }
+}
+
+// -----------------------------------------------------------------------------
 // ISR Timer untuk input shaper
 // -----------------------------------------------------------------------------
 uint32_t lastEventOff=0;
@@ -677,6 +669,36 @@ ISR_ATTR void shaperISR() {
 #endif
 
   uint32_t labsTime=++absTime;
+
+  // ----- Emergency Stop (Force Stop) -----
+  // Jika forceStop flag di-set, bersihkan semua buffer dan hentikan aktivitas
+  if (UNLIKELY(forceStop)) {
+    // Bersihkan semua buffer
+    sebhead = sebtail;  // Kosongkan step event buffer
+    lebhead = lebtail;  // Kosongkan laser event buffer
+    head = tail;        // Kosongkan motion buffer
+    
+    // Reset shaper accumulators
+    for (int i = 0; i < 3; i++) {
+      shapers[i].accumulator = 0;
+      shapers[i].signedAccum[0] = 0;
+      shapers[i].signedAccum[1] = 0;
+    }
+    
+    // Matikan tool
+    pwmValue = 0;
+    GPOClear(maskToolPwm);
+    if (toolCfg.pinToolOn < 255) {
+      GPOClear(maskToolOn);
+    }
+    
+    // Reset flags
+    jobRunning = false;
+    jobPaused = false;
+    stopping = false;
+    
+    return;  // Keluar dari ISR
+  }
 
   // ----- Step Event Consumption -----
   if (LIKELY(!sebempty)) {
@@ -715,6 +737,17 @@ ISR_ATTR void shaperISR() {
   if (LIKELY(jobRunning || isPreviewMode)) {
     pwmValue = laserEventBuffer[lebtail];
   }
+
+  // Update TOOLON pin state - High when PWM has value
+  if (toolCfg.pinToolOn < 255) {
+    bool shouldBeOn = (pwmValue > 0);
+    if (toolCfg.invertToolOn) shouldBeOn = !shouldBeOn;
+    if (shouldBeOn) {
+      GPOSet(maskToolOn);
+    } else {
+      GPOClear(maskToolOn);
+    }
+  }
   if (UNLIKELY(toolCfg.mode == 1 && isTestLaser)) {
     // Gunakan selisih untuk handle overflow uint32_t dengan aman
     if ((int32_t)(labsTime - testingLaser) >= 0) {
@@ -749,6 +782,24 @@ ISR_ATTR void shaperISR() {
         GPOSet(maskToolPwm);
       } else {
         GPOClear(maskToolPwm);
+      }
+    }
+  } else if (toolCfg.pwmMode == 2) {
+    // Zero Cross PWM Mode - untuk kontrol AC dengan zero-cross detection
+    // Update target power untuk zeroCrossISR
+    zeroCrossTargetPower = apwmValue;
+    
+    if (apwmValue == 0) {
+      GPOClear(maskToolPwm);
+    } else if (apwmValue >= 255) {
+      GPOSet(maskToolPwm);
+    } else {
+      // Cek apakah sudah waktunya nyalakan tool
+      // zeroCrossISR akan mematikan tool dan set toolOnAt saat ZC terdeteksi
+      // Di sini kita nyalakan tool saat labsTime >= toolOnAt
+      if (toolOnAt > 0 && (int32_t)(labsTime - toolOnAt) >= 0) {
+        GPOSet(maskToolPwm);
+        toolOnAt = 0; // Reset setelah nyala
       }
     }
   } else {
@@ -1560,6 +1611,16 @@ void startJob(String filename) {
   JobX = cx1;
   JobY = cy1;
   JobZ = cz1;
+  extern float previewMinX;
+  extern float previewMaxX;
+  extern float previewMinY;
+  extern float previewMaxY;
+  extern bool previewFirstMove;
+  isPreviewMode = false;
+  previewFirstMove = true;
+  previewMinX = previewMaxX = cx1;
+  previewMinY = previewMaxY = cy1;
+
   log("JobX: %f, JobY: %f, JobZ: %f\n", JobX, JobY, JobZ);
 
   // Try to open as GX format first
@@ -1843,6 +1904,103 @@ void testLaser() {
   isTestLaser = true;
 }
 
+// -----------------------------------------------------------------------------
+// Save Power-Fail State ke LittleFS
+// Dipanggil saat deteksi mati PLN dan job sedang running
+// -----------------------------------------------------------------------------
+void savePowerFailState() {
+  if (stateSaved) return; // Hanya save sekali
+  
+  // Set forceStop flag - ISR akan berhenti dan bersihkan buffer
+  forceStop = true;
+  extern File currentJobFile;
+  // Stop job jika sedang running
+  if (jobRunning && !isParsingComplete) {
+    stopping = true;
+    jobPaused = false;
+    // Tutup file job
+    currentJobFile.close();
+  }
+  
+  // Simpan binary: 3x int32_t (realStep X,Y,Z) + 3x float (jobX,Y,Z)
+  // Total 24 byte - jauh lebih cepat dari JSON
+  int32_t realSteps[3] = {
+    shapers[0].realStep,
+    shapers[1].realStep,
+    shapers[2].realStep
+  };
+  float jobPos[3] = {JobX, JobY, JobZ};
+  
+  File f = LittleFS.open(POWER_FAIL_FILE, "w");
+  if (f) {
+    f.write((uint8_t*)realSteps, sizeof(realSteps));
+    f.write((uint8_t*)jobPos, sizeof(jobPos));
+    f.close();
+    stateSaved = true;
+    log("State saved! Steps: %ld, %ld, %ld | Job: %.2f, %.2f, %.2f\n", 
+        realSteps[0], realSteps[1], realSteps[2], JobX, JobY, JobZ);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Load Power-Fail State dari LittleFS
+// Dipanggil saat boot untuk cek apakah ada state tersimpan
+// -----------------------------------------------------------------------------
+bool loadPowerFailState() {
+  if (!LittleFS.exists(POWER_FAIL_FILE)) {
+    log("Power fail state not found\n");
+    return false;
+  }
+  
+  File f = LittleFS.open(POWER_FAIL_FILE, "r");
+  if (!f || f.size() < 24) { // 12 byte realSteps + 12 byte jobPos
+    if (f) f.close();
+    return false;
+  }
+  
+  int32_t realSteps[3];
+  float jobPos[3];
+  
+  // Read binary data
+  if (f.read((uint8_t*)realSteps, sizeof(realSteps)) != sizeof(realSteps) ||
+      f.read((uint8_t*)jobPos, sizeof(jobPos)) != sizeof(jobPos)) {
+    f.close();
+    return false;
+  }
+  f.close();
+  
+  // Load ke resumeState
+  resumeState.realStepX = realSteps[0];
+  resumeState.realStepY = realSteps[1];
+  resumeState.realStepZ = realSteps[2];
+  
+  resumeState.jobX = jobPos[0];
+  resumeState.jobY = jobPos[1];
+  resumeState.jobZ = jobPos[2];
+  
+  resumeState.valid = true;
+  
+  // Set flag needResume dan hapus file
+  needResume = true;
+  LittleFS.remove(POWER_FAIL_FILE);
+  
+  log("State loaded! Steps: %ld, %ld, %ld | Job: %.2f, %.2f, %.2f\n", 
+      realSteps[0], realSteps[1], realSteps[2], jobPos[0], jobPos[1], jobPos[2]);
+  return true;
+}
+
+// -----------------------------------------------------------------------------
+// Clear Power-Fail State
+// Dipanggil setelah berhasil resume atau user memilih ignore
+// -----------------------------------------------------------------------------
+void clearPowerFailState() {
+  if (LittleFS.exists(POWER_FAIL_FILE)) {
+    LittleFS.remove(POWER_FAIL_FILE);
+    log("Power-fail state cleared\n");
+  }
+  resumeState.valid = false;
+}
+
 // =============================================================================
 // SECTION 9: CONFIGURATION
 // =============================================================================
@@ -1854,14 +2012,6 @@ void testLaser() {
 inline float round3(float value) { 
   return roundf(value * 1000.0f) / 1000.0f; 
 }
-
-// -----------------------------------------------------------------------------
-// Fungsi untuk mendapatkan tipe CNC berdasarkan mode tool
-// -----------------------------------------------------------------------------
-const char *getCNCType() { 
-  return toolCfg.mode == 1 ? "Laser" : "Router"; 
-}
-
 
 // -----------------------------------------------------------------------------
 // Load Axis Config from JSON
@@ -1890,7 +2040,7 @@ void writeConfigJson() {
     return;
   }
   f.print(
-    R"EOF({"wifi":{"ssid":"usaha karya","password":"45712319","lastOctet":44,"useStatic":true},"motion":{"junctionDev":0.1,"minPlannerSpeed":0,"enableInputShaping":false,"cancelOutReducer":false},"X":{"vel":200,"acc":2000,"stepsPerMm":-80,"freq":55,"damp":0.1,"shaperType":0,"pinStep":12,"pinDir":14,"hasEndstop":0,"backlash":0},"Y":{"vel":60,"acc":200,"stepsPerMm":255,"freq":25,"damp":0.1,"shaperType":2,"pinStep":2,"pinDir":13,"hasEndstop":0,"backlash":0},"Z":{"vel":50,"acc":500,"stepsPerMm":80,"freq":50,"damp":0.1,"shaperType":0,"pinStep":0,"pinDir":16,"hasEndstop":0,"backlash":0},"tool":{"pinPwm":15,"scale":50,"mode":1,"pwmMode":1},"homing":{"pinEndstop":16,"homingSpeed":100,"homingPullback":2},"system":{"broadcastPositionWhenJobRunning":true,"motorStepPulseWidth":1,"testLaserPower":255,"testLaserTime":15},"cncInfo":{"name":"CNC Machine 1"},"lcd":{"sda":0,"sda2":5,"rst":0,"scl":4,"addr":60,"kind":4,"contrast":6},"karyacnc":{"ip":"192.168.1.159","token":"","reportId":""},"cpuType":")EOF"
+    R"EOF({"wifi":{"ssid":"usaha karya","password":"45712319","lastOctet":44,"useStatic":true},"motion":{"junctionDev":0.1,"minPlannerSpeed":0,"enableInputShaping":false,"cancelOutReducer":false},"X":{"vel":200,"acc":2000,"stepsPerMm":-80,"freq":55,"damp":0.1,"shaperType":0,"pinStep":12,"pinDir":14,"hasEndstop":0,"backlash":0},"Y":{"vel":60,"acc":200,"stepsPerMm":255,"freq":25,"damp":0.1,"shaperType":2,"pinStep":2,"pinDir":13,"hasEndstop":0,"backlash":0},"Z":{"vel":50,"acc":500,"stepsPerMm":80,"freq":50,"damp":0.1,"shaperType":0,"pinStep":0,"pinDir":16,"hasEndstop":0,"backlash":0},"tool":{"pinPwm":15,"pinToolOn":255,"pinZeroCross":22,"scale":50,"mode":1,"pwmMode":1,"useZeroCross":false,"invertToolOn":false},"homing":{"pinEndstop":16,"homingSpeed":100,"homingPullback":2},"system":{"broadcastPositionWhenJobRunning":true,"motorStepPulseWidth":1,"testLaserPower":255,"testLaserTime":15},"cncInfo":{"name":"CNC Machine 1"},"lcd":{"sda":0,"sda2":5,"rst":0,"scl":4,"addr":60,"kind":4,"contrast":6},"karyacnc":{"ip":"192.168.1.159","token":"","reportId":""},"cpuType":")EOF"
   );
   f.print("\"");
   f.print(cpuType);
@@ -2002,9 +2152,14 @@ bool loadAllConfig() {
   if (doc.containsKey("tool")) {
     JsonObject tool = doc["tool"];
     toolCfg.pinPwm = tool["pinPwm"];
-    toolCfg.scale = tool["scale"];toolCfg.scale*=10;
+    toolCfg.pinToolOn = tool["pinToolOn"] | 255;  // 255 = NC (Not Connected)
+    toolCfg.pinZeroCross = tool["pinZeroCross"] | 22;  // Default GPIO22
+    toolCfg.scale = tool["scale"];
+    toolCfg.scale *= 10;
     toolCfg.mode = tool["mode"];
     toolCfg.pwmMode = tool["pwmMode"] | 0;
+    toolCfg.useZeroCross = tool["useZeroCross"] | false;
+    toolCfg.invertToolOn = tool["invertToolOn"] | false;
   }
 
   // Load konfigurasi Homing
@@ -2081,6 +2236,23 @@ bool loadAllConfig() {
   // Update mode pin untuk pin baru dan hitung masker
   setupAxisPins();
   pinMode(toolCfg.pinPwm, OUTPUT);
+
+  // Setup TOOLON pin jika diaktifkan
+  if (toolCfg.pinToolOn < 255) {
+    pinMode(toolCfg.pinToolOn, OUTPUT);
+    digitalWrite(toolCfg.pinToolOn, toolCfg.invertToolOn ? HIGH : LOW); // Default off
+  }
+
+  // Setup Zero Cross pin jika diaktifkan
+  if (toolCfg.useZeroCross && toolCfg.pinZeroCross >= 0) {
+    pinMode(toolCfg.pinZeroCross, INPUT_PULLUP);
+    #if defined(ESP8266)
+      attachInterrupt(digitalPinToInterrupt(toolCfg.pinZeroCross), zeroCrossISR, RISING);
+    #elif defined(ESP32)
+      attachInterrupt(digitalPinToInterrupt(toolCfg.pinZeroCross), zeroCrossISR, RISING);
+    #endif
+    log("Zero Cross detection enabled on GPIO%d\n", toolCfg.pinZeroCross);
+  }
 
   log("Init LCD\n");
   initUI();
@@ -2216,270 +2388,18 @@ void setupAxisPins() {
   maskDir[1] = (1 << pinDir[1]);
   maskDir[2] = (1 << pinDir[2]);
   maskToolPwm = (1 << toolCfg.pinPwm);
+  
+  // Setup mask untuk TOOLON pin jika diaktifkan
+  if (toolCfg.pinToolOn < 255) {
+    maskToolOn = (1 << toolCfg.pinToolOn);
+  } else {
+    maskToolOn = 0;
+  }
 }
 
 // =============================================================================
 // SECTION 10: NETWORK COMMUNICATION
 // =============================================================================
-
-
-// -----------------------------------------------------------------------------
-// Initialize ESP-NOW
-// -----------------------------------------------------------------------------
-void initESPNowForCNC() {
-#if defined(ESP8266)
-  if (esp_now_init() != 0) {
-    log("Error initializing ESP-NOW\n");
-    return;
-  }
-  esp_now_set_self_role(ESP_NOW_ROLE_COMBO);
-  esp_now_register_recv_cb(onESPNowDataRecv);
-  log("ESP-NOW Initialized (ESP8266)\n");
-#elif defined(ESP32)
-  if (esp_now_init() != ESP_OK) {
-    log("Error initializing ESP-NOW\n");
-    return;
-  }
-  esp_now_register_recv_cb(onESPNowDataRecv);
-  log("ESP-NOW Initialized (ESP32)\n");
-#endif
-}
-
-// -----------------------------------------------------------------------------
-// ESP-NOW Receive Callback
-// -----------------------------------------------------------------------------
-#if defined(ESP8266)
-void onESPNowDataRecv(uint8_t *mac, uint8_t *data, uint8_t len) {
-  if (len < sizeof(ESPNowMessage))
-    return;
-
-  ESPNowMessage *msg = (ESPNowMessage *)data;
-
-  switch (msg->msgType) {
-  case MSG_TYPE_MANAGER_BROADCAST:
-    handleManagerBroadcast(mac);
-    break;
-
-  case MSG_TYPE_MANAGER_CMD:
-    handleManagerCommand(msg);
-    break;
-
-  case MSG_TYPE_MANAGER_STATUS_REQ:
-    sendStatusToManager(mac);
-    break;
-  }
-}
-#elif defined(ESP32)
-void onESPNowDataRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
-  if (len < sizeof(ESPNowMessage))
-    return;
-
-  const uint8_t *mac = info->src_addr;
-  ESPNowMessage *msg = (ESPNowMessage *)data;
-
-  switch (msg->msgType) {
-  case MSG_TYPE_MANAGER_BROADCAST:
-    handleManagerBroadcast(mac);
-    break;
-
-  case MSG_TYPE_MANAGER_CMD:
-    handleManagerCommand(msg);
-    break;
-
-  case MSG_TYPE_MANAGER_STATUS_REQ:
-    sendStatusToManager(mac);
-    break;
-  }
-}
-#endif
-
-// -----------------------------------------------------------------------------
-// Handle Manager Broadcast
-// -----------------------------------------------------------------------------
-void handleManagerBroadcast(const uint8_t *mac) {
-  bool isNew = false;
-
-  for (int i = 0; i < 6; i++) {
-    if (managerMAC[i] != mac[i]) {
-      isNew = true;
-      break;
-    }
-  }
-
-  if (isNew || managerMAC[0] == 0) {
-    memcpy(managerMAC, mac, 6);
-    log("Manager MAC detected: %02X:%02X:%02X:%02X:%02X:%02X\n", mac[0], mac[1],
-        mac[2], mac[3], mac[4], mac[5]);
-  }
-
-  if (!managerFound) {
-    registerWithManager();
-    managerFound = true;
-  }
-}
-
-// -----------------------------------------------------------------------------
-// Register with Manager
-// -----------------------------------------------------------------------------
-void registerWithManager() {
-  ESPNowMessage msg;
-  msg.msgType = MSG_TYPE_CNC_REGISTER;
-
-  CNCRegisterData *reg = (CNCRegisterData *)msg.data;
-  strncpy(reg->name, cncName, 31);
-  reg->name[31] = '\0';
-  const char *type = getCNCType();
-  strncpy(reg->type, type, 15);
-  reg->type[15] = '\0';
-  strncpy(reg->ip, cncIP, 15);
-  reg->ip[15] = '\0';
-
-  esp_now_send(managerMAC, (uint8_t *)&msg, sizeof(msg));
-  log("Registered with manager: %s (%s) @ %s\n", cncName, type, cncIP);
-}
-
-// -----------------------------------------------------------------------------
-// Handle Manager Command
-// -----------------------------------------------------------------------------
-void handleManagerCommand(ESPNowMessage *msg) {
-  ManagerCmd *cmd = (ManagerCmd *)msg->data;
-
-  switch (cmd->cmd) {
-  case CMD_START: {
-    log("CMD: Start job %s\n", cmd->param);
-    String filename = String(cmd->param);
-    startJob(filename);
-    break;
-  }
-
-  case CMD_STOP:
-    log("CMD: Stop job\n");
-    stopJob();
-    break;
-
-  case CMD_PAUSE:
-    log("CMD: Pause job\n");
-    if (jobRunning && !jobPaused)
-      toggleJobPause();
-    break;
-
-  case CMD_RESUME:
-    log("CMD: Resume job\n");
-    if (jobRunning && jobPaused)
-      toggleJobPause();
-    break;
-
-  case CMD_HOME: {
-    log("CMD: Home axis %s\n", cmd->param);
-    int axis = -1;
-    if (strcmp(cmd->param, "X") == 0)
-      axis = 0;
-    else if (strcmp(cmd->param, "Y") == 0)
-      axis = 1;
-    else if (strcmp(cmd->param, "Z") == 0)
-      axis = 2;
-    else if (strcmp(cmd->param, "ALL") == 0)
-      axis = 3;
-
-    if (axis >= 0 && axis <= 3) {
-      homeAxisFromUI(axis);
-    }
-    break;
-  }
-
-  case CMD_JOG: {
-    log("CMD: Jog %s\n", cmd->param);
-    char axis = cmd->param[0];
-    int dir = 0;
-    if (strlen(cmd->param) > 2) {
-      dir = atoi(cmd->param + 2);
-    }
-
-    float jogDist[3] = {1.0, 1.0, 0.5};
-
-    switch (axis) {
-    case 'X':
-      addmove(G0Feed, cx1 + dir * jogDist[0], cy1, cz1, 0, 1, 0,false);
-      break;
-    case 'Y':
-      addmove(G0Feed, cx1, cy1 + dir * jogDist[1], cz1, 0, 1, 0,false);
-      break;
-    case 'Z':
-      addmove(G0Feed, cx1, cy1, cz1 + dir * jogDist[2], 0, 1, 0,false);
-      break;
-    }
-    break;
-  }
-
-  case CMD_RESET:
-    log("CMD: Reset position\n");
-    cx1 = cy1 = cz1 = 0;
-    head = tail;
-    resetShapers();
-    break;
-  }
-}
-
-// -----------------------------------------------------------------------------
-// Send Status to Manager
-// -----------------------------------------------------------------------------
-void sendStatusToManager(const uint8_t *mac) {
-  if (managerMAC[0] == 0)
-    return;
-
-  ESPNowMessage msg;
-  msg.msgType = MSG_TYPE_CNC_STATUS;
-
-  CNCStatus *status = (CNCStatus *)msg.data;
-  status->jobRunning = jobRunning;
-  status->jobPaused = jobPaused;
-  status->progress = progressPercent;
-  strncpy(status->fileName, currentJobFilename.c_str(), 63);
-  status->fileName[63] = '\0';
-  status->posX = cx1;
-  status->posY = cy1;
-  status->posZ = cz1;
-
-  esp_now_send(managerMAC, (uint8_t *)&msg, sizeof(msg));
-}
-
-// -----------------------------------------------------------------------------
-// Broadcast Position to Manager
-// -----------------------------------------------------------------------------
-void broadcastPositionToManager() {
-  if (!jobRunning || managerMAC[0] == 0)
-    return;
-
-  if (!systemCfg.broadcastPositionWhenJobRunning) {
-    // Jika broadcast posisi dimatikan, tetap kirim status job
-    sendStatusToManager(managerMAC);
-    return;
-  }
-
-  ESPNowMessage msg;
-  msg.msgType = MSG_TYPE_CNC_POSITION;
-
-  CNCPositionData *pos = (CNCPositionData *)msg.data;
-  pos->x = cx1;
-  pos->y = cy1;
-  pos->z = cz1;
-  pos->timestamp = millis();
-
-  esp_now_send(managerMAC, (uint8_t *)&msg, sizeof(msg));
-}
-
-// -----------------------------------------------------------------------------
-// Send Status to Manager Periodically
-// -----------------------------------------------------------------------------
-void sendStatusToManagerPeriodically() {
-  if (!managerFound || managerMAC[0] == 0)
-    return;
-
-  if (millis() - lastManagerStatusSend > 1000) {
-    sendStatusToManager(managerMAC);
-    lastManagerStatusSend = millis();
-  }
-}
 
 // -----------------------------------------------------------------------------
 // URL Encode Helper
@@ -3072,15 +2992,6 @@ void systemTask(void *pvParameters) {
     webSocket.loop();
     ArduinoOTA.handle();
 
-    sendStatusToManagerPeriodically();
-
-    // Broadcast posisi secara berkala saat job running
-    static uint32_t lastBroadcast = 0;
-    if (jobRunning && (millis() - lastBroadcast > 100)) {
-      broadcastPositionToManager();
-      lastBroadcast = millis();
-    }
-    
     // UI can be slow, handle periodically
     static uint32_t lastUiTime = 0;
     if (millis() - lastUiTime > 50) {
@@ -3135,6 +3046,7 @@ void setup() {
   log("Load config\n");
   loadAllConfig();
 
+
   setupEndstopPin();
   log("Endstop pin: %d\n", homingCfg.pinEndstop);
 
@@ -3166,8 +3078,6 @@ void setup() {
   log("CNC IP: %s, Name: %s\n", cncIP, cncName);
 
   setupRoutes();
-
-  initESPNowForCNC();
 
   webSocket.begin();
   webSocket.disableHeartbeat();
@@ -3231,6 +3141,37 @@ void setup() {
   timerAlarm(timer, 1, true, 0);
 #endif
   log("Timer started\n");
+  // Cek apakah ada saved state dari power-fail
+  if (loadPowerFailState()) {
+    log("!!! POWER-FAIL STATE DETECTED - Auto Resume !!!\n");
+    log("Saved steps: X=%ld Y=%ld Z=%ld\n", 
+        resumeState.realStepX, resumeState.realStepY, resumeState.realStepZ);
+  }
+
+  // Apply resume state jika perlu
+  if (needResume) {
+    log("Auto-resuming position...\n");
+    // Set posisi mesin ke step count tersimpan (tanpa gerakan fisik)
+    shapers[0].realStep = resumeState.realStepX;
+    shapers[1].realStep = resumeState.realStepY;
+    shapers[2].realStep = resumeState.realStepZ;
+    updateRealPos();
+
+    // Update job start position juga
+    JobX = resumeState.jobX;
+    JobY = resumeState.jobY;
+    JobZ = resumeState.jobZ;
+    
+    log("Position restored: X=%.3f Y=%.3f Z=%.3f\n", cx1, cy1, cz1);
+    
+    // Reset flag
+    needResume = false;
+    resumeState.valid = false;
+  }
+  // testing power fail, 1 menit dari mesin start, gerakkan mesin
+  // lastZeroCrossTimeMs = millis()+30000;
+  // toolCfg.useZeroCross = true;
+
 }
 
 // -----------------------------------------------------------------------------
@@ -3258,12 +3199,6 @@ void coreloop(){
     yield();
   }
 
-  sendStatusToManagerPeriodically();
-
-  if (jobRunning && (millis() - lastPositionBroadcast > 100)) {
-    broadcastPositionToManager();
-    lastPositionBroadcast = millis();
-  }
 #endif
 
   // Record position periodically
@@ -3282,6 +3217,19 @@ void coreloop(){
 }
 
 void loop() {
+  // Deteksi mati PLN - cek jika zero-cross tidak terdeteksi dalam waktu tertentu
+  if (toolCfg.useZeroCross && !powerFailDetected && !stateSaved) {
+    int32_t elapsedSinceZC = millis() - lastZeroCrossTimeMs;
+
+    if (elapsedSinceZC > POWER_FAIL_THRESHOLD_MS && lastZeroCrossTimeMs > 0) {
+      powerFailDetected = true;
+      log("POWER FAIL DETECTED! Elapsed since ZC: %d ms\n", elapsedSinceZC);
+      
+      // Simpan state sebelum mati
+      savePowerFailState();
+    }
+  }
+
 #if defined(ESP8266)
   processJob();
 #endif

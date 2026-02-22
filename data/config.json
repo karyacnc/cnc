@@ -1,0 +1,77 @@
+{
+    "wifi": {
+        "ssid": "",
+        "password": "",
+        "staticPrefix": "192.168.1",
+        "lastOctet": 45,
+        "useStatic": true
+    },
+    "motion": {
+        "junctionDev": 0.05,
+        "minPlannerSpeed": 0.0,
+        "enableInputShaping": false,
+        "cancelOutReducer": true
+    },
+    "X": {
+        "vel": 200.0,
+        "acc": 1000.0,
+        "stepsPerMm": 100.0,
+        "freq": 55.0,
+        "damp": 0.1,
+        "shaperType": 1,
+        "pinStep": 4,
+        "pinDir": 5,
+        "hasEndstop": 0
+    },
+    "Y": {
+        "vel": 60.0,
+        "acc": 200.0,
+        "stepsPerMm": 190.0,
+        "freq": 40.0,
+        "damp": 0.1,
+        "shaperType": 1,
+        "pinStep": 12,
+        "pinDir": 13,
+        "hasEndstop": 0
+    },
+    "Z": {
+        "vel": 50.0,
+        "acc": 500.0,
+        "stepsPerMm": 80.0,
+        "freq": 50.0,
+        "damp": 0.1,
+        "shaperType": 0,
+        "pinStep": 14,
+        "pinDir": 16,
+        "hasEndstop": 0
+    },
+    "tool": {
+        "pinPwm": 2,
+        "scale": 100,
+        "mode": 0
+    },
+    "homing": {
+        "pinEndstop": 16,
+        "homingSpeed": 100.0,
+        "homingPullback": 2.0
+    },
+    "system": {
+        "broadcastPositionWhenJobRunning": false,
+        "motorStepPulseWidth": 2,
+        "testLaserPower": 255,
+        "testLaserTime": 1
+    },
+    "cncInfo": {
+        "name": "CNC Machine 1"
+    },
+    "lcd": {
+        "sda": 0,
+        "sda2": 5,
+        "rst": 0,
+        "contrast": 6,
+        "scl": 4,
+        "addr": 60,
+        "kind": 4
+    },
+    "cpuType": "ESP8266"
+}

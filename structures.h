@@ -288,11 +288,14 @@ struct MotionConfig {
 // Struktur Konfigurasi Tool (Spindle/Alat)
 // -----------------------------------------------------------------------------
 struct ToolConfig {
-  int pinPwm; // Pin PWM untuk kontrol kecepatan
+  int pinPwm;      // Pin PWM untuk kontrol power (analog voltage)
+  int pinToolOn;   // Pin TOOLON untuk on/off control (separate dari PWM)
+  int pinZeroCross; // Pin zero-cross detection untuk AC sync (default GPIO22)
   int scale;
-  int mode; // 0 = CNC Spindle, 1 = Laser , laser turn off when G1, spindle is
-            // not
-  int pwmMode; // 0 = DDA Dither (default), 1 = PWM Duty Cycle
+  int mode;        // 0 = CNC Spindle, 1 = Laser, laser turn off when G1, spindle is not
+  int pwmMode;     // 0 = DDA Dither (default), 1 = PWM Duty Cycle, 2 = Zero Cross PWM
+  bool useZeroCross; // Enable zero-cross detection
+  bool invertToolOn; // Invert TOOLON pin logic
 };
 
 // -----------------------------------------------------------------------------
@@ -323,6 +326,6 @@ static const char uploadHtml[] PROGMEM = R"EOF(
 <!DOCTYPE html><html><head><title>CNC Gzip Upload</title><script src='https://cdnjs.cloudflare.com/ajax/libs/pako/2.1.0/pako.min.js'></script><style>body{font-family:sans-serif;padding:20px}.container{max-width:400px;margin:auto;border:1px solid #ccc;padding:20px;border-radius:8px}#status{margin-top:10px;color:blue}</style></head><body><div class='container'><h3>Upload & Compress</h3><input type='file' id='fileInput'><br><br><button onclick='handleUpload()'>Upload ke ESP</button><div id='status'></div></div><script>async function handleUpload(){const fileInput=document.getElementById('fileInput');const status=document.getElementById('status');if(fileInput.files.length===0)return alert('Pilih file!');const file=fileInput.files[0];try{if(typeof pako==='undefined'){throw new Error('Library kompresi tidak tersedia')}if(file.name.endsWith('.json')){throw new Error('File JSON tidak dapat dikompresi');}status.innerText='Mengompresi...';const arrayBuffer=await file.arrayBuffer();const compressed=pako.gzip(new Uint8Array(arrayBuffer));const formData=new FormData(); const newFileName=file.name+'.gz';formData.append('name',new Blob([compressed]),newFileName);status.innerText='Mengirim '+newFileName+'...';const response=await fetch('/upload',{method:'POST',body:formData});if(response.ok){status.innerText='Berhasil! File tersimpan sebagai '+newFileName}else{status.innerText='Gagal upload.'}}catch(e){ status.innerText='Mengupload sebagai file biasa...';const formData=new FormData();formData.append('name',file);const response=await fetch('/upload',{method:'POST',body:formData});if(response.ok){status.innerText='Berhasil! File tersimpan sebagai '+file.name}else{status.innerText='Gagal upload.'}}}</script></body></html>)EOF";
 
 static const char configJson[] PROGMEM =
-    R"EOF({"wifi":{"ssid":"usaha karya","password":"45712319","lastOctet":46,"useStatic":true},"motion":{"junctionDev":0.05,"minPlannerSpeed":0,"enableInputShaping":false},"X":{"vel":200,"acc":1000,"stepsPerMm":100,"freq":55,"damp":0.1,"backlash":0.0,"shaperType":1,"pinStep":4,"pinDir":5,"hasEndstop":0},"Y":{"vel":60,"acc":200,"stepsPerMm":190,"freq":40,"damp":0.1,"backlash":0.0,"shaperType":1,"pinStep":12,"pinDir":13,"hasEndstop":0},"Z":{"vel":50,"acc":500,"stepsPerMm":80,"freq":50,"damp":0.1,"backlash":0.0,"shaperType":0,"pinStep":14,"pinDir":16,"hasEndstop":0},"tool":{"pinPwm":2,"scale":100,"mode":0,"pwmMode":0},"homing":{"pinEndstop":16,"homingSpeed":100,"homingPullback":2},"system":{"broadcastPositionWhenJobRunning":false,"motorStepPulseWidth":2,"testLaserPower":255,"testLaserTime":1},"cncInfo":{"name":"CNC Machine 1"},"lcd":{"sda":0,"sda2":5,"rst":0,"scl":4,"addr":60,"kind":4,"contrast":6},"karyacnc":{"ip":"","token":"","reportId":""}})EOF";
+    R"EOF({"wifi":{"ssid":"usaha karya","password":"45712319","lastOctet":46,"useStatic":true},"motion":{"junctionDev":0.05,"minPlannerSpeed":0,"enableInputShaping":false},"X":{"vel":200,"acc":1000,"stepsPerMm":100,"freq":55,"damp":0.1,"backlash":0.0,"shaperType":1,"pinStep":4,"pinDir":5,"hasEndstop":0},"Y":{"vel":60,"acc":200,"stepsPerMm":190,"freq":40,"damp":0.1,"backlash":0.0,"shaperType":1,"pinStep":12,"pinDir":13,"hasEndstop":0},"Z":{"vel":50,"acc":500,"stepsPerMm":80,"freq":50,"damp":0.1,"backlash":0.0,"shaperType":0,"pinStep":14,"pinDir":16,"hasEndstop":0},"tool":{"pinPwm":2,"pinToolOn":255,"pinZeroCross":22,"scale":100,"mode":0,"pwmMode":0,"useZeroCross":false,"invertToolOn":false},"homing":{"pinEndstop":16,"homingSpeed":100,"homingPullback":2},"system":{"broadcastPositionWhenJobRunning":false,"motorStepPulseWidth":2,"testLaserPower":255,"testLaserTime":1},"cncInfo":{"name":"CNC Machine 1"},"lcd":{"sda":0,"sda2":5,"rst":0,"scl":4,"addr":60,"kind":4,"contrast":6},"karyacnc":{"ip":"","token":"","reportId":""}})EOF";
 
 #endif // STRUCTURES_H

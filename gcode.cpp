@@ -10,8 +10,6 @@ bool isGxMode = false;
 GXParserState gxState;
 
 volatile bool isPreviewMode = false;
-static float lastZ = 0;
-static File shapeFileWrite;
 float previewMinX = 0;
 float previewMaxX = 0;
 float previewMinY = 0;
@@ -90,10 +88,17 @@ void initGxParser(int version) {
     gxState.initialized = false;
   }
 }
-
+extern float lastJobSize[2];
+void completeParse(){
+  float width = (previewMaxX-previewMinX);
+  float height = (previewMaxY-previewMinY);
+  lastJobSize[0]=width+1;
+  lastJobSize[1]=height+1;
+}
 void readGxLine() {
   if (!currentJobFile.available()) {
     isParsingComplete = true;
+    completeParse();
     currentJobFile.close();
     return;
   }
@@ -214,31 +219,17 @@ void readGxLine() {
   }
 
   if (cmd.seen_G && (cmd.G == 0 || cmd.G == 1)) {
-    if (isPreviewMode) {
-      if (gxState.AZ <= 0 && lastZ > 0) {
-        // Detect Plunge: Z moves from >0 to <=0
-        if (shapeFileWrite) {
-          ShapeRecord rec;
-          rec.filePos = qpos;
-          rec.x = gxState.AX;
-          rec.y = gxState.AY;
-          rec.z = gxState.AZ;
-          shapeFileWrite.write((uint8_t*)&rec, sizeof(ShapeRecord));
-        }
-      }
-      lastZ = gxState.AZ;
-
-      if (previewFirstMove) {
-        previewMinX = previewMaxX = cmd.targetX;
-        previewMinY = previewMaxY = cmd.targetY;
-        previewFirstMove = false;
-      } else {
-        if (cmd.targetX < previewMinX) previewMinX = cmd.targetX;
-        if (cmd.targetX > previewMaxX) previewMaxX = cmd.targetX;
-        if (cmd.targetY < previewMinY) previewMinY = cmd.targetY;
-        if (cmd.targetY > previewMaxY) previewMaxY = cmd.targetY;
-      }
+    if (previewFirstMove) {
+      previewMinX = previewMaxX = cmd.targetX;
+      previewMinY = previewMaxY = cmd.targetY;
+      previewFirstMove = false;
     } else {
+      if (cmd.targetX < previewMinX) previewMinX = cmd.targetX;
+      if (cmd.targetX > previewMaxX) previewMaxX = cmd.targetX;
+      if (cmd.targetY < previewMinY) previewMinY = cmd.targetY;
+      if (cmd.targetY > previewMaxY) previewMaxY = cmd.targetY;
+    }
+    if (!isPreviewMode) {
       float feed = cmd.G == 0 ? G0Feed : G1Feed;
       int isG0 = cmd.G == 0 ? 1 : 0;
       // log0("G%d X%f Y%f Z%f\n", cmd.G, gxState.AX, gxState.AY, gxState.AZ);
@@ -269,6 +260,7 @@ void readGxLine() {
 void readTextGCodeLine() {
   if (!currentJobFile.available()) {
     isParsingComplete = true;
+    completeParse();
     currentJobFile.close();
     return;
   }
@@ -378,48 +370,17 @@ void readTextGCodeLine() {
       }
     }
 
-    if (isPreviewMode) {
-      if (targetZ <= 0 && lastZ > 0) {
-        // Detect Plunge in text G-code
-        if (shapeFileWrite) {
-          ShapeRecord rec;
-          rec.filePos = jobBytesRead - line.length() - 1; // Approximate position
-          rec.x = targetX;
-          rec.y = targetY;
-          rec.z = targetZ;
-          shapeFileWrite.write((uint8_t*)&rec, sizeof(ShapeRecord));
-        }
-      }
-      lastZ = targetZ;
-
-      if (previewFirstMove) {
-        previewMinX = previewMaxX = targetX;
-        previewMinY = previewMaxY = targetY;
-        previewFirstMove = false;
-      } else {
-        if (targetX < previewMinX) previewMinX = targetX;
-        if (targetX > previewMaxX) previewMaxX = targetX;
-        if (targetY < previewMinY) previewMinY = targetY;
-        if (targetY > previewMaxY) previewMaxY = targetY;
-      }
+    if (previewFirstMove) {
+      previewMinX = previewMaxX = targetX;
+      previewMinY = previewMaxY = targetY;
+      previewFirstMove = false;
     } else {
-      // DEBUG: Log parsed G-code moves (first 50)
-      static uint32_t moveCount = 0;
-      if (moveCount < 50) {
-        float dx = targetX - cx1;
-        float dy = targetY - cy1;
-        float dz = targetZ - cz1;
-        float dis = sqrtf(dx * dx + dy * dy + dz * dz);
-        // if (dis > 0.0001) {
-        //   log("PARSED[%u] %s X=%.3f Y=%.3f Z=%.3f F=%.1f dis=%.3fmm\n",
-        //       moveCount++,
-        //       isG0 ? "G0" : "G1",
-        //       targetX, targetY, targetZ,
-        //       feed * 60.0f,
-        //       dis);
-        // }
-      }
-
+      if (targetX < previewMinX) previewMinX = targetX;
+      if (targetX > previewMaxX) previewMaxX = targetX;
+      if (targetY < previewMinY) previewMinY = targetY;
+      if (targetY > previewMaxY) previewMaxY = targetY;
+    }
+    if (!isPreviewMode) {
       addmove(feed, targetX, targetY, targetZ, currentToolPower, isG0, gcodeMode, false);
     }
   }
@@ -449,9 +410,7 @@ void previewJob(String filename) {
   }
   
   // Open shapes file for recording during preview
-  shapeFileWrite = LittleFS.open("/shapes.dat", "w");
-  lastZ = 10.0; // Start with a safe Z height assumption
-
+ 
   isPreviewMode = true;
   previewFirstMove = true;
   previewMinX = previewMaxX = cx1;
@@ -476,27 +435,20 @@ void previewJob(String filename) {
     }
   }
 
-  if (shapeFileWrite) {
-    shapeFileWrite.close();
-  }
-
   isParsingComplete = false;
   currentJobFile.close();
-
+  completeParse();
   float xasal = cx1;
   float yasal = cy1;  
   float currZ = cz1;
   float testD=0.1;
-  float width = (previewMaxX-previewMinX)-testD;
-  float height = (previewMaxY-previewMinY)-testD;
-  extern float lastJobSize[2];
-  lastJobSize[0]=width+1;
-  lastJobSize[1]=height+1;
   float znaik=systemCfg.testLaserTime*cfg[2].vel*0.001; // hitung z naik memakai kecepatan axis Z dan jarak menjadi systemCfg.testLaserTime
   if (toolCfg.mode==0) znaik=10;
   int p=systemCfg.testLaserPower;
   int G1Feed=100;
   int G0Feed=100;
+  float width=lastJobSize[0];
+  float height=lastJobSize[1];
   addmove(G1Feed, testD, 0, znaik, p, 0, 1, false);
   addmove(G0Feed, width, 0, 0, 0, 1, 1,false);
 
@@ -535,41 +487,3 @@ bool getShape(int index, ShapeRecord &rec) {
   return true;
 }
 
-bool resumeFromShape(String filename, int shapeIndex) {
-  if (jobRunning) return false;
-
-  ShapeRecord rec;
-  if (!getShape(shapeIndex, rec)) return false;
-
-  // 1. Open Job File
-  if (!openGxFile("/" + filename)) {
-      // Try text mode if not GX
-      currentJobFile = LittleFS.open("/" + filename, "r");
-      if (!currentJobFile) return false;
-      isGxMode = false;
-  }
-
-  // 2. Set Logical Position to match the file's coordinate at this shape
-  // This implements the "Manual Alignment" logic: 
-  // Physical machine is aligned to the shape's pattern, so we update accumulators.
-  gxState.AX = rec.x;
-  gxState.AY = rec.y;
-  gxState.AZ = rec.z;
-  
-  cx1 = rec.x;
-  cy1 = rec.y;
-  cz1 = rec.z;
-
-  // 3. Jump to the byte position
-  currentJobFile.seek(rec.filePos);
-  jobBytesRead = rec.filePos;
-  
-  jobRunning = true;
-  jobPaused = false;
-  isParsingComplete = false;
-  
-  log("Resuming Job %s from shape #%d at Pos:%u X:%.2f Y:%.2f\n", 
-      filename.c_str(), shapeIndex, rec.filePos, rec.x, rec.y);
-      
-  return true;
-}

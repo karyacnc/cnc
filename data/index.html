@@ -1105,10 +1105,35 @@
                             </select>
                         </div>
                         <div class="config-item">
-                            <label title="DDA Dither = high frequency pulse density, better for small power adjustments&#10;PWM Duty Cycle = traditional 250Hz PWM, better for laser PSUs with slow response">PWM Type (?)</label>
+                            <label title="DDA Dither = high frequency pulse density, better for small power adjustments&#10;PWM Duty Cycle = traditional 250Hz PWM, better for laser PSUs with slow response&#10;Zero Cross PWM = for AC control with zero-cross detection">PWM Type (?)</label>
                             <select id="toolPwmMode">
                                 <option value="0">DDA Dither (High Freq)</option>
                                 <option value="1">PWM Duty Cycle (250Hz)</option>
+                                <option value="2">Zero Cross PWM (AC)</option>
+                            </select>
+                        </div>
+                        <div class="config-item">
+                            <label>TOOLON Pin</label>
+                            <input type="text" id="pinToolOn" value="" placeholder="NC=Not Connected"
+                                oninput="this.value = this.value.toUpperCase()">
+                        </div>
+                        <div class="config-item">
+                            <label>Zero Cross Pin</label>
+                            <input type="text" id="pinZeroCross" value="IO22"
+                                oninput="this.value = this.value.toUpperCase()">
+                        </div>
+                        <div class="config-item">
+                            <label>Use Zero Cross</label>
+                            <select id="toolUseZeroCross">
+                                <option value="false">Disabled</option>
+                                <option value="true">Enabled</option>
+                            </select>
+                        </div>
+                        <div class="config-item">
+                            <label>Invert TOOLON</label>
+                            <select id="toolInvertToolOn">
+                                <option value="false">Normal</option>
+                                <option value="true">Inverted</option>
                             </select>
                         </div>
                     </div>
@@ -1198,15 +1223,17 @@
             { 255: 'NC',15: 'IO15', 2: 'IO2', 0: 'IO0', 4: 'IO4', 16: 'IO16', 17: 'IO17', 5: 'IO5', 18: 'IO18', 19: 'IO19', 21: 'IO21', 3: 'IO3', 1: 'IO1', 22: 'IO22', 23: 'IO23', 13: 'IO13', 12: 'IO12', 14: 'IO14', 27: 'IO27', 26: 'IO26', 25: 'IO25', 33: 'IO33', 32: 'IO32', 17: 'TX2', 16: 'RX2', 36: 'A0' }
         ];
 
-        const pinNameToNum = name => {
+const pinNameToNum = name => {
             const idx = cfg.cpuType === "ESP32" ? 1 : 0;
             const key = name.trim().toUpperCase();
+            if (key === '' || key === '-') return 255; // Pin tidak terkoneksi
             return pinMap[idx][key] !== undefined ? pinMap[idx][key] : (parseInt(key) || 0);
         };
 
         const pinNumToName = num => {
             const idx = cfg.cpuType === "ESP32" ? 1 : 0;
             const n = parseInt(num);
+            if (n === 255) return ''; // NC - Not Connected, tampilkan kosong
             return reversePinMap[idx][n] !== undefined ? reversePinMap[idx][n] : n.toString();
         };
 
@@ -1386,6 +1413,10 @@
                 setVal('toolScale', cfg.tool.scale);
                 setVal('toolMode', cfg.tool.mode);
                 setVal('toolPwmMode', cfg.tool.pwmMode || 0);
+                setVal('pinToolOn', pinNumToName(cfg.tool.pinToolOn !== undefined ? cfg.tool.pinToolOn : 255));
+                setVal('pinZeroCross', pinNumToName(cfg.tool.pinZeroCross !== undefined ? cfg.tool.pinZeroCross : 22));
+                setVal('toolUseZeroCross', cfg.tool.useZeroCross ? 'true' : 'false');
+                setVal('toolInvertToolOn', cfg.tool.invertToolOn ? 'true' : 'false');
                 updateToolModeDisplay(cfg.tool.mode);
             }
 
@@ -1453,7 +1484,7 @@
                 X: { vel: toNum('velX'), acc: toNum('accX'), stepsPerMm: toNum('stepsX'), freq: toNum('freqX'), damp: toNum('dampX'), shaperType: toInt('shaperX'), pinStep: pinNameToNum(getVal('pinStepX')), pinDir: pinNameToNum(getVal('pinDirX')), hasEndstop: toInt('hasEndstopX'), backlash: toNum('backlashX') },
                 Y: { vel: toNum('velY'), acc: toNum('accY'), stepsPerMm: toNum('stepsY'), freq: toNum('freqY'), damp: toNum('dampY'), shaperType: toInt('shaperY'), pinStep: pinNameToNum(getVal('pinStepY')), pinDir: pinNameToNum(getVal('pinDirY')), hasEndstop: toInt('hasEndstopY'), backlash: toNum('backlashY') },
                 Z: { vel: toNum('velZ'), acc: toNum('accZ'), stepsPerMm: toNum('stepsZ'), freq: 0, damp: 0, shaperType: 0, pinStep: pinNameToNum(getVal('pinStepZ')), pinDir: pinNameToNum(getVal('pinDirZ')), hasEndstop: toInt('hasEndstopZ'), backlash: toNum('backlashZ') },
-                tool: { pinPwm: pinNameToNum(getVal('pinToolPwm')), scale: toInt('toolScale'), mode: toInt('toolMode'), pwmMode: toInt('toolPwmMode') },
+                tool: { pinPwm: pinNameToNum(getVal('pinToolPwm')), pinToolOn: pinNameToNum(getVal('pinToolOn')), pinZeroCross: pinNameToNum(getVal('pinZeroCross')), scale: toInt('toolScale'), mode: toInt('toolMode'), pwmMode: toInt('toolPwmMode'), useZeroCross: getVal('toolUseZeroCross') === 'true', invertToolOn: getVal('toolInvertToolOn') === 'true' },
                 homing: { pinEndstop: pinNameToNum(getVal('pinEndstop')), homingSpeed: toNum('homingSpeed'), homingPullback: toNum('homingPullback') },
                 system: { broadcastPositionWhenJobRunning: getVal('broadcastPositionWhenJobRunning') === 'true', motorStepPulseWidth: toInt('motorStepPulseWidth'), testLaserPower: toInt('testLaserPower'), testLaserTime: toInt('testLaserTime') },
                 cncInfo: { name: getVal('cncName').trim() || 'CNC Machine 1' },

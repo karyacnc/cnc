@@ -1918,7 +1918,7 @@ static IRAM_ATTR void IR_IRQHandler() {
     // Reset if we get a long pause
     if (duration > 20000) {
       ir_count = 0;
-      
+      ir_data = 0;  // Reset data buffer to prevent old data being read
       break;
     }
 
@@ -1935,6 +1935,7 @@ static IRAM_ATTR void IR_IRQHandler() {
         uint32_t required_delay = (ir_repeat == 1) ? ir_firstRepeatDelay : ir_repeatDelay;
         if (currentTime - ir_lastOk > required_delay)  {
           ir_repeat++;
+          ir_lastOk = currentTime;  // Update timestamp for next repeat timing
           // Serial.print("+");
         }
       }
@@ -1995,12 +1996,12 @@ static bool IRAvailable() {
 static Nec_data_t IRRead() {
   Nec_data_t data = {0, 0};
 
-  if (ir_repeat) {
+  if (ir_repeat && ir_data != 0) {  // Validate data is not zero/empty
     data.address = (ir_data) & 0xFF;
     data.command = (ir_data >> 16) & 0xFF;
     ir_repeat--;
     ir_count = 0;
-    //ir_data = 0;
+    ir_data = 0;  // Clear data after reading to prevent re-reading old data
   }
 
   return data;

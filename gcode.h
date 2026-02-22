@@ -48,7 +48,6 @@ void processHoming();
 int32_t startmove();
 void previewJob(String filename);
 int scanShapes(String filename);
-bool resumeFromShape(String filename, int shapeIndex);
 int getShapeCount();
 bool getShape(int index, ShapeRecord &rec);
 #endif
